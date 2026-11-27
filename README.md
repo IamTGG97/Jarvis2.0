@@ -76,11 +76,41 @@ npm run dev
 
 Open the localhost URL printed by Vite and allow camera/microphone access.
 Press the microphone button, speak, and pause. After silence is detected, the
-recorded batch is transcribed locally and sent to Ollama for a text response.
+recorded batch is transcribed locally and sent, together with the camera frame
+captured at the press and its detections, to `/api/respond/vision`, which
+answers from the object detector, the local vision model, or Ollama with
+conversation memory (see below).
 Completed transcripts and responses are saved in PostgreSQL for the current
 conversation. Jarvis includes up to three recent turns and up to three relevant
 earlier turns as context for its next response. Audio and camera images are not
 stored.
+
+### Microphone and speech detection
+
+The mic ring grows with the sound it hears, so you can see Jarvis is hearing
+you. Recording stops after about 1.6 s of silence once you have spoken. If no
+speech is heard within 8 s, Jarvis says so instead of recording forever.
+
+Speech detection (`src/vad.ts`) learns the room's background noise during the
+first 0.3 s and counts speech as clearly louder than that, so a quiet laptop mic
+works. (The old fixed threshold never heard 75% of recordings at a quarter of
+normal mic volume; the adaptive one heard them all in the same simulation.)
+The browser's noise suppression, echo cancellation and automatic gain control
+are turned on. If Jarvis still can't hear you, check Windows **Settings ->
+System -> Sound -> Input** and raise the input volume.
+
+### Streaming answers and spoken replies
+
+Answers appear word by word as the model writes them (`POST
+/api/respond/vision/stream`, newline-delimited JSON: `delta` pieces, then one
+`done` event with the full structured answer, or an `error` event). Jarvis speaks
+each sentence as soon as it is finished, using a **voice installed on this
+computer** (browser speech synthesis; online "cloud" voices are skipped so the
+text never leaves the machine). The sentence being spoken is highlighted. Use the
+speaker button next to the mic to mute; your choice is remembered. Pressing the
+mic interrupts Jarvis. If no local English voice is installed the button is
+disabled and replies stay text only. Use Chrome or Edge; install an English
+voice under **Settings -> Time & language -> Speech** if there is none.
 
 To override defaults, set `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, and `WHISPER_MODEL`
 in `.env`. The default chat model is intentionally small for computers with limited
@@ -96,6 +126,12 @@ fallback, install `qwen2.5:0.5b` and set `OLLAMA_MODEL=qwen2.5:0.5b`. See
   is the Chicago Bulls." Set `MEMORY_EMBEDDINGS=off` for keyword-only search.
   If the embedding model is unavailable, Jarvis falls back to keyword search and
   shows a warning under its answer.
+- **Speed:** a turn is saved as soon as the answer is done, and its embedding is
+  computed in the background, which makes each answer finish about 2-3 s sooner
+  on a 2-core laptop. The newest turns are still found right away (they are
+  always included as recent turns). A failure in the background step shows up
+  as a warning with the next answer. Set `MEMORY_EMBED_IN_BACKGROUND=off` to
+  embed before finishing (useful for memory evaluations).
 - **Existing turns:** turns saved before embeddings existed (or while the
   embedding model was down) can be embedded with:
 
@@ -134,12 +170,8 @@ sends it (as a JPEG, in memory) to `/api/detect` while it is already listening.
 Boxes and labels are drawn over the camera view for a few seconds, and a small
 "Seen: ..." summary with a person indicator appears at the top. If detection
 fails, a short note appears there instead and the voice flow carries on.
-The app does not send the frame or detections with the question yet; that
-wiring is the next step (see below). Until then, `/api/respond` tells the model
-it has no camera this turn, so "What do you see?" gets an honest "I can't see
-anything right now" instead of an invented answer.
 
-### Answering questions about the camera frame (backend)
+### Answering questions about the camera frame
 
 `POST /api/respond/vision` takes `multipart/form-data` with `transcript`,
 `session_id`, and optionally `detections` (the `/api/detect` JSON) and `file`
@@ -173,8 +205,31 @@ curl.exe -F "transcript=How many people are here?" -F "session_id=00000000-0000-
 from the conversation menu or with `curl.exe -X DELETE
 http://127.0.0.1:8000/api/sessions/00000000-0000-4000-8000-000000000001`.)
 
+**In the app**, every question goes to `/api/respond/vision` with the frame and
+detections from the mic press. Under the answer a small tag says where it came
+from: "Looked at camera" (detector), "Looked closely" (vision model), "From
+memory" (qwen, no camera needed), "Camera, detector only" (the vision model
+failed), or "No camera data". Hover it for details. The objects the answer
+used are outlined in yellow over the video (dashed with "?" when the detector
+was unsure). The app first asks `POST /api/respond/route` (no model runs) which
+route the question will take, so it can say **"Looking closely at the
+camera…"** with a timer only when the slow vision model is really used; that
+can take minutes on a small laptop. A **Stop waiting** button stops waiting in
+the browser (the backend may still finish and save the turn). Detector and
+vision-model warnings appear in small amber text.
+
+End-to-end check against the real backend, PostgreSQL and Ollama (sends the
+test photo with questions for every route plus memory follow-ups, prints
+pass/fail and latency, and deletes its test conversation):
+
+```powershell
+.\.venv\Scripts\python.exe backend\e2e_check.py             # the vision-model case can take minutes
+.\.venv\Scripts\python.exe backend\e2e_check.py --skip-vlm
+```
+
 Frontend helper tests (box math for the mirrored `object-fit: cover` video,
-summary text, API errors) run without extra packages:
+summary text, the vision answer client, route tags, waiting text, API errors)
+run without extra packages:
 
 ```powershell
 $env:OPENSSL_CONF = ''
