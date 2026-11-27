@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
@@ -37,7 +38,7 @@ def jpeg(size=(640, 480)):
 class Mocks:
     """Patch memory, the chat model and the VLM; record calls."""
 
-    def __init__(self, vlm_answers=("It is red.",), chat_answer="Hello."):
+    def __init__(self, vlm_answers=("It is red.",), chat_answer="Hello.", vlm_enabled=True):
         self.vlm = AsyncMock(side_effect=list(vlm_answers))
         self.chat = AsyncMock(return_value=chat_answer)
         self.patches = [
@@ -45,6 +46,8 @@ class Mocks:
             patch("main.remember_turn", return_value=None),
             patch("main._generate_response", self.chat),
             patch("main.reasoning.ask_vlm", self.vlm),
+            # The app default is off; most tests here exercise the VLM route itself.
+            patch.dict(os.environ, {"VLM_ENABLED": "on" if vlm_enabled else "off"}),
         ]
 
     def __enter__(self):
@@ -279,6 +282,87 @@ class RespondVisionTests(unittest.TestCase):
             response = post({"transcript": "Describe this in detail", "session_id": SESSION,
                              "detections": "[]"}, data, "image/png")
         self.assertEqual(response.status_code, 200, response.text)
+
+
+class VlmDisabledTests(unittest.TestCase):
+    """The default: the slow close-look vision model is off, so color/text
+    questions get an instant honest answer from the detector instead of a
+    multi-minute wait."""
+
+    def test_color_question_is_answered_honestly_without_the_vision_model(self):
+        with Mocks(vlm_enabled=False) as m:
+            response = post({"transcript": "What color is the bottle?", "session_id": SESSION,
+                             "detections": json.dumps(SCENE)}, jpeg())
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["route"], "detections")
+        self.assertIn("turned off", body["response"])
+        self.assertIn("bottle", body["response"])  # what the detector does know
+        self.assertNotIn("red", body["response"].lower())  # nothing invented about the color
+        self.assertEqual(body["confidence"], "low")
+        self.assertIn("turned off", body["vision_warning"])
+        self.assertEqual([o["label"] for o in body["objects_referenced"]], ["bottle"])
+        m.vlm.assert_not_called()
+        m.chat.assert_not_called()
+        m.save.assert_called_once()  # the text turn is still remembered
+
+    def test_without_detections_it_still_answers_honestly(self):
+        with Mocks(vlm_enabled=False) as m:
+            response = post({"transcript": "What color is my shirt?", "session_id": SESSION,
+                             "detections": json.dumps({**SCENE, "detections": []})}, jpeg())
+        body = response.json()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("can't read colors", body["response"])
+        self.assertEqual(body["objects_referenced"], [])
+        self.assertIsNone(body["confidence"])
+        m.vlm.assert_not_called()
+
+    def test_uncertain_detection_keeps_its_own_hedged_answer(self):
+        # Only a weak cup: it used to escalate to the VLM (minutes). Now the
+        # detector's own "I'm not sure" answer is the reply.
+        with Mocks(vlm_enabled=False) as m:
+            response = post({"transcript": "Is there a cup here?", "session_id": SESSION,
+                             "detections": json.dumps(SCENE)}, jpeg())
+        body = response.json()
+        self.assertEqual(body["route"], "detections")
+        self.assertIn("not sure", body["response"])
+        self.assertEqual(body["confidence"], "low")
+        m.vlm.assert_not_called()
+
+    def test_detector_questions_are_unaffected(self):
+        with Mocks(vlm_enabled=False):
+            response = post({"transcript": "How many laptops do you see?", "session_id": SESSION,
+                             "detections": json.dumps(SCENE)}, jpeg())
+        self.assertEqual(response.json()["response"], "I count two laptops.")
+
+    def test_preview_never_promises_a_close_look(self):
+        for body in [
+            {"transcript": "What color is the bottle?", "has_image": True, "detections": SCENE},
+            {"transcript": "Is there a cup here?", "has_image": True, "detections": SCENE},
+        ]:
+            with self.subTest(question=body["transcript"]), Mocks(vlm_enabled=False):
+                response = TestClient(main.app).post("/api/respond/route", json=body)
+                self.assertFalse(response.json()["uses_vision_model"])
+
+    def test_streamed_answer_is_instant_too(self):
+        with Mocks(vlm_enabled=False) as m:
+            response = TestClient(main.app).post(
+                "/api/respond/vision/stream",
+                data={"transcript": "What does the label say?", "session_id": SESSION,
+                      "detections": json.dumps(SCENE)},
+                files={"file": ("frame.jpg", jpeg(), "image/jpeg")},
+            )
+        lines = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+        self.assertEqual([e["type"] for e in lines], ["delta", "done"])
+        self.assertIn("turned off", lines[0]["text"])
+        m.vlm.assert_not_called()
+
+    def test_turning_it_on_restores_the_vision_route(self):
+        with Mocks(vlm_answers=["The bottle is clear."], vlm_enabled=True) as m:
+            response = post({"transcript": "What color is the bottle?", "session_id": SESSION,
+                             "detections": json.dumps(SCENE)}, jpeg())
+        self.assertEqual(response.json()["route"], "vlm")
+        m.vlm.assert_called_once()
 
 
 class RememberRouteTests(unittest.TestCase):

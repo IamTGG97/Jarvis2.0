@@ -7,8 +7,8 @@ route plus memory follow-ups, prints pass/fail and latency per case, and
 deletes its test conversation afterwards (also before starting, in case an
 earlier run was interrupted).
 
-    .\\.venv\\Scripts\\python.exe backend\\e2e_check.py            # all cases (VLM can take minutes)
-    .\\.venv\\Scripts\\python.exe backend\\e2e_check.py --skip-vlm
+    .\\.venv\\Scripts\\python.exe backend\\e2e_check.py            # default: the vision model is off
+    .\\.venv\\Scripts\\python.exe backend\\e2e_check.py --vlm-on   # backend started with VLM_ENABLED=on (can take minutes)
     .\\.venv\\Scripts\\python.exe backend\\e2e_check.py --out results.json
 
 Nothing is written except the text turns of the test session, which are
@@ -245,7 +245,9 @@ def fallback_is_labeled(body: dict) -> str | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="http://127.0.0.1:8000")
-    parser.add_argument("--skip-vlm", action="store_true", help="skip the slow vision-model case")
+    parser.add_argument("--vlm-on", action="store_true",
+                        help="the backend runs with VLM_ENABLED=on: test the (slow) vision-model case "
+                             "instead of the default 'vision model is off' case")
     parser.add_argument("--out", help="write the results as JSON here")
     args = parser.parse_args()
 
@@ -290,9 +292,16 @@ def main() -> int:
         runner.ask_stream("detections", "How many people are here?", "detections",
                           check=contains_any("three people", "3 people"))
         runner.ask_stream("text", "Which drink do I like the most?", "text", check=contains_any("mango"))
-        if not args.skip_vlm:
+        if args.vlm_on:
+            # The server must run with VLM_ENABLED=on; this can take minutes.
             runner.ask("vlm-color", "What color is the bottle?", "vlm", extra=fallback_is_labeled,
                        timeout=VLM_TIMEOUT)
+        else:
+            # The default (VLM_ENABLED=off): an instant, honest answer, no waiting.
+            runner.ask("vlm-off-color", "What color is the bottle?", "detections",
+                       check=contains_any("turned off"),
+                       extra=lambda b: None if b["response"] and "red" not in b["response"].lower()
+                       and "blue" not in b["response"].lower() else "invented a color")
     finally:
         runner.cleanup()
         total = time.perf_counter() - started

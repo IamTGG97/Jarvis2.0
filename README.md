@@ -184,7 +184,12 @@ one route per question:
   milliseconds, with weak detections (under 0.5) phrased as "might be".
 - `vlm`: color, text/brand, comparison, "what is this". The frame (cropped to
   the object when one is named) goes to a local vision-language model
-  (`VLM_MODEL`, default `moondream`, Apache-2.0).
+  (`VLM_MODEL`, default `moondream`, Apache-2.0). **This is off by default**
+  (`VLM_ENABLED=off`): on this laptop it took minutes and was mostly wrong, so
+  those questions get an instant honest answer instead ("I can't read colors,
+  text, brands or fine details on this computer yet, because the close-look
+  vision model is turned off", plus what the detector can see). Set
+  `VLM_ENABLED=on` in `.env` to use it, e.g. on a stronger computer.
 - `no_vision`: a visual question arrived without a frame, so Jarvis says it
   can't see.
 
@@ -223,8 +228,8 @@ test photo with questions for every route plus memory follow-ups, prints
 pass/fail and latency, and deletes its test conversation):
 
 ```powershell
-.\.venv\Scripts\python.exe backend\e2e_check.py             # the vision-model case can take minutes
-.\.venv\Scripts\python.exe backend\e2e_check.py --skip-vlm
+.\.venv\Scripts\python.exe backend\e2e_check.py            # default: the vision model is off
+.\.venv\Scripts\python.exe backend\e2e_check.py --vlm-on   # backend started with VLM_ENABLED=on; can take minutes
 ```
 
 Frontend helper tests (box math for the mirrored `object-fit: cover` video,

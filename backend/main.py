@@ -369,6 +369,8 @@ async def _answer_with_vlm(
     detections: list[reasoning.Detection],
     detector_answer: reasoning.Answer | None = None,
 ) -> reasoning.Answer:
+    if not reasoning.vlm_enabled():
+        return reasoning.vlm_disabled_answer(decision, detections, detector_answer)
     focus, note = reasoning.choose_vlm_focus(decision, detections)
     region = reasoning.crop_for(image, focus)
     cropped = region is not image

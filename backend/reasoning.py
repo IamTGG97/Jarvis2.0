@@ -772,6 +772,47 @@ def vlm_failure_answer(
     )
 
 
+def vlm_enabled() -> bool:
+    """Whether questions that need a close look may go to the vision-language
+    model. Off by default: on this 2-core, 6 GB laptop moondream took minutes
+    per answer and was mostly wrong or empty (docs/overnight/phase4-vlm-benchmark.md),
+    so a color/text/brand question would just hang. Set ``VLM_ENABLED=on`` to
+    use it anyway, e.g. on a stronger computer."""
+    return os.getenv("VLM_ENABLED", "off").strip().lower() in {"on", "1", "true", "yes"}
+
+
+def vlm_disabled_answer(
+    decision: RouteDecision,
+    detections: list[Detection],
+    detector_answer: Answer | None = None,
+) -> Answer:
+    """The honest, instant answer when a question needs the vision model but it
+    is turned off. ``detector_answer`` is set when the detection route wanted a
+    closer look at an uncertain result: its own answer already says it was unsure."""
+    if detector_answer is not None:
+        return detector_answer
+    sure = select_objects([d for d in detections if d.confidence >= CONFIDENT], [])
+    relevant = [d for d in sure if d.label in decision.target_labels] or sure
+    if decision.unknown_target:
+        text = (
+            f"I can't look for a {decision.unknown_target} right now: my object detector "
+            "doesn't know what that is, and the close-look vision model is turned off on "
+            "this computer."
+        )
+    else:
+        text = (
+            "I can't read colors, text, brands or fine details on this computer yet, because "
+            "the close-look vision model is turned off."
+        )
+    if relevant:
+        text += f" What I can tell you is that I can see {_group_phrase(relevant)}."
+    return Answer(
+        text, "detections", bool(relevant), [d.as_reference() for d in relevant],
+        "low" if relevant else None, "vision model is turned off",
+        vision_warning="The close-look vision model is turned off on this computer.",
+    )
+
+
 def expected_route(
     question: str, has_image: bool, detections: list[Detection] | None
 ) -> tuple[RouteDecision, bool]:
@@ -782,7 +823,7 @@ def expected_route(
     uses_vlm = decision.route == "vlm"
     if decision.route == "detections" and has_image:
         uses_vlm = answer_from_detections(decision, detections or []).escalate
-    return decision, uses_vlm
+    return decision, uses_vlm and vlm_enabled()
 
 
 def honest_no_vision(decision: RouteDecision) -> Answer:

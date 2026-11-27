@@ -227,7 +227,7 @@ export function routeTag(answer: Pick<VisionAnswer, 'route' | 'confidence' | 'vi
   switch (answer.route) {
     case 'detections':
       return answer.vision_warning
-        ? { text: `Camera, detector only${confidence}`, tone: 'warning', title: `The vision model failed, so this comes from the object detector only.${debug}` }
+        ? { text: `Camera, detector only${confidence}`, tone: 'warning', title: `The vision model did not run (it is off or it failed), so this comes from the object detector only.${debug}` }
         : { text: `Looked at camera${confidence}`, tone: 'vision', title: `Answered from the object detector's results for the captured frame.${debug}` }
     case 'vlm':
       return answer.vision_warning

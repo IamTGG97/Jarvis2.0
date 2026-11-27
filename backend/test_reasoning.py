@@ -334,6 +334,22 @@ class HelperTests(unittest.TestCase):
             r.vlm_settings()
         self.assertEqual(error.exception.status_code, 503)
 
+    def test_vision_model_is_off_unless_switched_on(self):
+        env = {k: v for k, v in os.environ.items() if k != "VLM_ENABLED"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertFalse(r.vlm_enabled(), "off by default")
+        for value, expected in [("on", True), ("ON", True), ("1", True), ("true", True), ("yes", True),
+                                ("off", False), ("0", False), ("", False), ("maybe", False)]:
+            with self.subTest(value=value), patch.dict(os.environ, {"VLM_ENABLED": value}):
+                self.assertEqual(r.vlm_enabled(), expected)
+
+    def test_preview_flag_follows_the_switch(self):
+        scene = [r.Detection("bottle", 0.7, 0.2, 0.4, 0.1, 0.2)]
+        for value, expected in [("on", True), ("off", False)]:
+            with self.subTest(value=value), patch.dict(os.environ, {"VLM_ENABLED": value}):
+                _, uses_vlm = r.expected_route("What color is the bottle?", True, scene)
+                self.assertEqual(uses_vlm, expected)
+
 
 class AskVlmTests(unittest.TestCase):
     def run_with(self, handler, **env):
