@@ -1,4 +1,3 @@
-from io import BytesIO
 import json
 import os
 import unittest
@@ -6,9 +5,10 @@ from unittest.mock import patch
 from uuid import UUID
 
 import httpx
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
-from main import RespondRequest, _ollama_chat_options, app, respond, transcribe
+from main import RespondRequest, _ollama_chat_options, app, respond
 from memory import RetrievedMemory
 
 TEST_SESSION_ID = UUID("fdde5172-0d09-4eb6-8502-ad4a65448b19")
@@ -27,20 +27,70 @@ class SpeechApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/api/sessions/{session_id}", route_paths)
         self.assertIn("/api/sessions/{session_id}/turns", route_paths)
 
-    async def test_rejects_empty_audio(self) -> None:
-        upload = UploadFile(file=BytesIO(b""), filename="empty.webm")
+    def test_rejects_empty_audio(self) -> None:
+        response = TestClient(app).post(
+            "/api/transcribe", files={"file": ("empty.webm", b"", "audio/webm")}
+        )
 
-        with self.assertRaises(HTTPException) as error:
-            await transcribe(upload)
+        self.assertEqual(response.status_code, 400)
 
-        self.assertEqual(error.exception.status_code, 400)
+    def test_transcribes_audio_locally(self) -> None:
+        with patch("main._transcribe_audio", return_value="recognized words") as model:
+            response = TestClient(app).post(
+                "/api/transcribe", files={"file": ("utterance.webm", b"audio", "audio/webm")}
+            )
 
-    async def test_transcribes_audio_locally(self) -> None:
-        upload = UploadFile(file=BytesIO(b"audio"), filename="utterance.webm")
-        with patch("main._transcribe_audio", return_value="recognized words"):
-            result = await transcribe(upload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"transcript": "recognized words"})
+        model.assert_called_once_with(b"audio")
 
-        self.assertEqual(result, {"transcript": "recognized words"})
+    def test_missing_audio_field(self) -> None:
+        response = TestClient(app).post("/api/transcribe", files={"other": ("a.webm", b"x")})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(TestClient(app).post("/api/transcribe", json={}).status_code, 422)
+
+    def test_rejects_audio_over_limit_from_header(self) -> None:
+        response = TestClient(app).post(
+            "/api/transcribe",
+            content=b"x",
+            headers={
+                "content-type": "multipart/form-data; boundary=abc",
+                "content-length": str(26 * 1024 * 1024),
+            },
+        )
+        self.assertEqual(response.status_code, 413)
+
+    def test_rejects_audio_over_limit_while_streaming(self) -> None:
+        # No usable content-length: the size cap must still apply mid-stream.
+        def chunks():
+            yield b"--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.webm\"\r\n\r\n"
+            for _ in range(27):
+                yield b"\0" * (1024 * 1024)
+
+        with patch("main._transcribe_audio") as model:
+            response = TestClient(app).post(
+                "/api/transcribe",
+                content=chunks(),
+                headers={"content-type": "multipart/form-data; boundary=abc"},
+            )
+        self.assertEqual(response.status_code, 413)
+        model.assert_not_called()
+
+    def test_long_recording_is_never_spooled_to_disk(self) -> None:
+        # Regression: FastAPI's UploadFile spooled audio over 1 MB into a temp
+        # file. A 2 MB recording must reach the model straight from memory.
+        audio = os.urandom(2 * 1024 * 1024)
+        with patch("main._transcribe_audio", return_value="words") as model, \
+                patch("tempfile.TemporaryFile", side_effect=AssertionError("temp file created")), \
+                patch("tempfile.NamedTemporaryFile", side_effect=AssertionError("temp file created")), \
+                patch("builtins.open", side_effect=AssertionError("open() called")), \
+                patch("os.open", side_effect=AssertionError("os.open() called")):
+            response = TestClient(app).post(
+                "/api/transcribe", files={"file": ("long.webm", audio, "audio/webm")}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        model.assert_called_once_with(audio)
 
     async def test_rejects_blank_transcript(self) -> None:
         with self.assertRaises(HTTPException) as error:

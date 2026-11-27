@@ -13,7 +13,7 @@ import av
 import httpx
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request
 from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -99,13 +99,60 @@ def _transcribe_audio(audio: bytes) -> str:
         return " ".join(segment.text.strip() for segment in segments).strip()
 
 
-@app.post("/api/transcribe")
-async def transcribe(file: UploadFile = File(...)) -> dict[str, str]:
-    audio = await file.read()
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+AUDIO_TOO_LARGE_DETAIL = "Audio must be 25 MB or smaller."
+MISSING_AUDIO_DETAIL = [
+    {"type": "missing", "loc": ["body", "file"], "msg": "Field required", "input": None}
+]
+TRANSCRIBE_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {
+                        "file": {
+                            "type": "string",
+                            "format": "binary",
+                            "description": "Recorded audio (webm/mp4/wav), at most 25 MB.",
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+
+async def _read_audio_upload(request: Request) -> bytes:
+    """Return the ``file`` field's bytes, parsed entirely in memory.
+
+    FastAPI's ``UploadFile`` parameter would spool recordings over 1 MB into a
+    temporary file on disk; raw audio must never be stored, even briefly.
+    """
+    form = await read_form_in_memory(
+        request,
+        max_request_bytes=MAX_AUDIO_BYTES + 64 * 1024,
+        too_large_detail=AUDIO_TOO_LARGE_DETAIL,
+    )
+    try:
+        upload = form.get("file")
+        if not isinstance(upload, StarletteUpload):
+            raise HTTPException(status_code=422, detail=MISSING_AUDIO_DETAIL)
+        return await upload.read(MAX_AUDIO_BYTES + 1)
+    finally:
+        await form.close()
+
+
+@app.post("/api/transcribe", openapi_extra=TRANSCRIBE_BODY)
+async def transcribe(request: Request) -> dict[str, str]:
+    audio = await _read_audio_upload(request)
     if not audio:
         raise HTTPException(status_code=400, detail="The uploaded audio file is empty.")
-    if len(audio) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Audio must be 25 MB or smaller.")
+    if len(audio) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail=AUDIO_TOO_LARGE_DETAIL)
 
     try:
         transcript = await run_in_threadpool(_transcribe_audio, audio)

@@ -77,40 +77,43 @@ class _RequestTooLarge(Exception):
     pass
 
 
-class _InMemoryMultiPartParser(MultiPartParser):
-    # The body is capped at MAX_REQUEST_BYTES before parsing, so keeping the
-    # whole file part in RAM is bounded. Starlette's default (1 MB) would roll
-    # larger frames over into a temp file on disk.
-    spool_max_size = MAX_REQUEST_BYTES + 1
-
-
-async def _capped_body(request: Request) -> AsyncIterator[bytes]:
+async def _capped_body(request: Request, max_bytes: int) -> AsyncIterator[bytes]:
     received = 0
     async for chunk in request.stream():
         received += len(chunk)
-        if received > MAX_REQUEST_BYTES:
+        if received > max_bytes:
             raise _RequestTooLarge
         yield chunk
 
 
-async def read_form_in_memory(request: Request, missing_detail: object = MISSING_FILE_DETAIL):
-    """Parse a multipart body (at most one file, 5 MB + 64 KB in total) fully
-    in memory. Also used by ``POST /api/respond/vision``. The caller must
+async def read_form_in_memory(
+    request: Request,
+    missing_detail: object = MISSING_FILE_DETAIL,
+    max_request_bytes: int = MAX_REQUEST_BYTES,
+    too_large_detail: str = TOO_LARGE_DETAIL,
+):
+    """Parse a multipart body (at most one file, ``max_request_bytes`` in
+    total, 5 MB + 64 KB by default) fully in memory. Also used by
+    ``POST /api/respond/vision`` and ``POST /api/transcribe``. The caller must
     ``await form.close()``."""
     declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
-        raise HTTPException(status_code=413, detail=TOO_LARGE_DETAIL)
+    if declared.isdigit() and int(declared) > max_request_bytes:
+        raise HTTPException(status_code=413, detail=too_large_detail)
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if media_type != "multipart/form-data":
         raise HTTPException(status_code=422, detail=missing_detail)
 
-    parser = _InMemoryMultiPartParser(
-        request.headers, _capped_body(request), max_files=1, max_fields=10
+    parser = MultiPartParser(
+        request.headers, _capped_body(request, max_request_bytes), max_files=1, max_fields=10
     )
+    # The body is capped before parsing, so keeping the whole file part in RAM
+    # is bounded. Starlette's default (1 MB) would roll larger uploads over
+    # into a temp file on disk.
+    parser.spool_max_size = max_request_bytes + 1
     try:
         return await parser.parse()
     except _RequestTooLarge:
-        raise HTTPException(status_code=413, detail=TOO_LARGE_DETAIL) from None
+        raise HTTPException(status_code=413, detail=too_large_detail) from None
     except MultiPartException as error:
         raise HTTPException(status_code=400, detail=f"Malformed upload: {error.message}") from error
 
