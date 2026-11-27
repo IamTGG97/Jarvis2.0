@@ -357,7 +357,8 @@ def save_conversation_turn(
     response: str,
     embedding: list[float] | None = None,
     embedding_model: str | None = None,
-) -> None:
+) -> int:
+    """Save one turn and return its row id (so a vector can be added later)."""
     with _connect() as connection, connection.cursor() as cursor:
         cursor.execute(
             """
@@ -372,9 +373,26 @@ def save_conversation_turn(
             INSERT INTO conversation_turns
                 (session_id, transcript, response, embedding, embedding_model)
             VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (session_id, transcript, response, embedding, embedding_model),
         )
+        return int(cursor.fetchone()["id"])
+
+
+def set_turn_embedding(turn_id: int, embedding: list[float], embedding_model: str) -> bool:
+    """Attach a vector to a saved turn. False if the turn no longer exists
+    (its conversation was deleted while the vector was being computed)."""
+    with _connect() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE conversation_turns
+            SET embedding = %s, embedding_model = %s
+            WHERE id = %s
+            """,
+            (embedding, embedding_model, turn_id),
+        )
+        return cursor.rowcount > 0
 
 
 def backfill_embeddings(

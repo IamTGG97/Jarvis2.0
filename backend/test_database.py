@@ -16,6 +16,7 @@ from database import (
     initialize_database,
     save_conversation_turn,
     search_conversation_turns,
+    set_turn_embedding,
 )
 
 TEST_SESSION_ID = UUID("fdde5172-0d09-4eb6-8502-ad4a65448b19")
@@ -35,6 +36,11 @@ class FakeCursor:
     def __init__(self, results: list[list[dict[str, str]]] | None = None) -> None:
         self.results = results or []
         self.executions: list[tuple[str, tuple[object, ...] | None]] = []
+        self.insert_id = 1  # what INSERT ... RETURNING id gives back
+        self.rowcount = 1  # rows touched by the last UPDATE
+
+    def fetchone(self) -> dict[str, int]:
+        return {"id": self.insert_id}
 
     def __enter__(self) -> "FakeCursor":
         return self
@@ -256,14 +262,27 @@ class DatabaseTests(unittest.TestCase):
         embed.assert_called_once_with(["User: Q\nJarvis: A"], "document")
         self.assertEqual(cursor.executions[1][1], [([0.5, 0.5], "nomic-embed-text", 7)])
 
+    def test_set_turn_embedding_updates_one_row(self) -> None:
+        cursor = FakeCursor()
+        with patch("database._connect", return_value=FakeConnection(cursor)):
+            self.assertTrue(set_turn_embedding(7, [0.5, 0.25], "nomic-embed-text"))
+            cursor.rowcount = 0  # the conversation was deleted meanwhile
+            self.assertFalse(set_turn_embedding(8, [0.1], "nomic-embed-text"))
+
+        self.assertIn("UPDATE conversation_turns", cursor.executions[0][0])
+        self.assertEqual(cursor.executions[0][1], ([0.5, 0.25], "nomic-embed-text", 7))
+
     def test_saves_turn_and_creates_session_if_needed(self) -> None:
         cursor = FakeCursor()
+        cursor.insert_id = 42
         connection = FakeConnection(cursor)
 
         with patch("database._connect", return_value=connection):
-            save_conversation_turn(TEST_SESSION_ID, "Question", "Answer")
+            turn_id = save_conversation_turn(TEST_SESSION_ID, "Question", "Answer")
 
+        self.assertEqual(turn_id, 42)
         self.assertEqual(len(cursor.executions), 2)
+        self.assertIn("RETURNING id", cursor.executions[1][0])
         self.assertIn("INSERT INTO conversation_sessions", cursor.executions[0][0])
         self.assertEqual(cursor.executions[0][1], (TEST_SESSION_ID,))
         self.assertIn("INSERT INTO conversation_turns", cursor.executions[1][0])
