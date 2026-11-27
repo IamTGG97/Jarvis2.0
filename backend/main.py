@@ -79,13 +79,41 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+DEFAULT_WHISPER_MODEL = "base.en"
+DEFAULT_WHISPER_PROMPT = "Jarvis, a voice assistant with a camera."
+
+
+def _whisper_options() -> dict:
+    """Decoding settings, chosen with ``backend/eval_transcription.py``.
+
+    On synthetic speech at several volumes, noise levels and a reverberant
+    room, ``base.en`` with a wider search (beam 5) and a short hint of expected
+    words made 1.9% word errors against 4.0% for the old ``tiny.en`` / beam 1
+    setting, at about 2.7 s instead of 1.3 s per utterance. The silence filter
+    stays on: real recordings have silence around the speech, where Whisper can
+    invent words; on the hardest test conditions it cost about 0.2 points.
+    """
+    options: dict = {
+        "language": "en",
+        "beam_size": max(1, int(os.getenv("WHISPER_BEAM_SIZE", "5"))),
+        "vad_filter": os.getenv("WHISPER_VAD_FILTER", "on").strip().lower()
+        not in {"off", "0", "false", "no"},
+        # Each utterance is independent; earlier text would only add drift.
+        "condition_on_previous_text": False,
+    }
+    prompt = os.getenv("WHISPER_INITIAL_PROMPT", DEFAULT_WHISPER_PROMPT).strip()
+    if prompt:
+        options["initial_prompt"] = prompt
+    return options
+
+
 def _transcribe_audio(audio: bytes) -> str:
     from faster_whisper import WhisperModel, decode_audio
 
     global transcription_model
     with transcription_lock:
         if transcription_model is None:
-            model_name = os.getenv("WHISPER_MODEL", "tiny.en")
+            model_name = os.getenv("WHISPER_MODEL", DEFAULT_WHISPER_MODEL)
             transcription_model = WhisperModel(
                 model_name,
                 device="cpu",
@@ -93,12 +121,7 @@ def _transcribe_audio(audio: bytes) -> str:
             )
 
         samples = decode_audio(io.BytesIO(audio), sampling_rate=16_000)
-        segments, _ = transcription_model.transcribe(
-            samples,
-            language="en",
-            beam_size=1,
-            vad_filter=True,
-        )
+        segments, _ = transcription_model.transcribe(samples, **_whisper_options())
         return " ".join(segment.text.strip() for segment in segments).strip()
 
 

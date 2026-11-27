@@ -8,7 +8,7 @@ import httpx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from main import RespondRequest, _ollama_chat_options, app, respond
+from main import RespondRequest, _ollama_chat_options, _transcribe_audio, _whisper_options, app, respond
 from memory import RetrievedMemory
 
 TEST_SESSION_ID = UUID("fdde5172-0d09-4eb6-8502-ad4a65448b19")
@@ -43,6 +43,49 @@ class SpeechApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {"transcript": "recognized words"})
         model.assert_called_once_with(b"audio")
+
+    def test_whisper_defaults_and_overrides(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            for name in ("WHISPER_BEAM_SIZE", "WHISPER_VAD_FILTER", "WHISPER_INITIAL_PROMPT"):
+                os.environ.pop(name, None)
+            options = _whisper_options()
+        self.assertEqual(options["language"], "en")
+        self.assertEqual(options["beam_size"], 5)
+        self.assertTrue(options["vad_filter"])
+        self.assertFalse(options["condition_on_previous_text"])
+        self.assertIn("Jarvis", options["initial_prompt"])
+
+        with patch.dict(os.environ, {
+            "WHISPER_BEAM_SIZE": "0", "WHISPER_VAD_FILTER": "off", "WHISPER_INITIAL_PROMPT": "  ",
+        }):
+            options = _whisper_options()
+        self.assertEqual(options["beam_size"], 1, "beam size is never below 1")
+        self.assertFalse(options["vad_filter"])
+        self.assertNotIn("initial_prompt", options, "blank prompt disables the hint")
+
+    def test_transcription_uses_the_chosen_model_and_options(self) -> None:
+        import sys
+        import types
+
+        calls = {}
+
+        class FakeModel:
+            def __init__(self, name, **kwargs):
+                calls["model"] = (name, kwargs)
+
+            def transcribe(self, samples, **kwargs):
+                calls["options"] = kwargs
+                return iter([types.SimpleNamespace(text=" Hello"), types.SimpleNamespace(text=" there. ")]), None
+
+        fake = types.SimpleNamespace(WhisperModel=FakeModel, decode_audio=lambda *a, **k: [0.0])
+        env = {k: v for k, v in os.environ.items() if not k.startswith("WHISPER_")}
+        with patch.dict(sys.modules, {"faster_whisper": fake}), \
+                patch.dict(os.environ, env, clear=True), \
+                patch("main.transcription_model", None):
+            self.assertEqual(_transcribe_audio(b"audio"), "Hello there.")
+
+        self.assertEqual(calls["model"], ("base.en", {"device": "cpu", "compute_type": "int8"}))
+        self.assertEqual(calls["options"]["beam_size"], 5)
 
     def test_missing_audio_field(self) -> None:
         response = TestClient(app).post("/api/transcribe", files={"other": ("a.webm", b"x")})

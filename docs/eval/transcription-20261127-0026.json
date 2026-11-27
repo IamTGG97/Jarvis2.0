@@ -1,0 +1,85 @@
+[
+  {
+    "config": {
+      "name": "base-b5-prompt-vad",
+      "model": "base.en",
+      "beam_size": 5,
+      "vad_filter": true,
+      "initial_prompt": "Jarvis, a voice assistant with a camera."
+    },
+    "load_s": 2.4,
+    "mean_wer": 0.033,
+    "conditions": {
+      "clean": {
+        "wer": 0.0,
+        "median_s": 2.96
+      },
+      "very_noisy": {
+        "wer": 0.062,
+        "median_s": 2.99
+      },
+      "room": {
+        "wer": 0.036,
+        "median_s": 3.03
+      }
+    },
+    "worst": [
+      {
+        "condition": "very_noisy",
+        "id": "p10-zira-normal",
+        "expected": "My dog is named Biscuit and he is three years old.",
+        "heard": "My dog is named this bit and he was three years old.",
+        "errors": 3
+      },
+      {
+        "condition": "room",
+        "id": "p04-david-fast",
+        "expected": "Which team did I say I root for?",
+        "heard": "Which game did I say I report?",
+        "errors": 3
+      },
+      {
+        "condition": "very_noisy",
+        "id": "p04-david-normal",
+        "expected": "Which team did I say I root for?",
+        "heard": "Which team did I say I report?",
+        "errors": 2
+      },
+      {
+        "condition": "very_noisy",
+        "id": "p04-david-fast",
+        "expected": "Which team did I say I root for?",
+        "heard": "Which team did I say I report?",
+        "errors": 2
+      },
+      {
+        "condition": "very_noisy",
+        "id": "p04-zira-fast",
+        "expected": "Which team did I say I root for?",
+        "heard": "Which team did I say I report?",
+        "errors": 2
+      },
+      {
+        "condition": "very_noisy",
+        "id": "p07-zira-fast",
+        "expected": "Remind me what my sister's name is.",
+        "heard": "Reminding what my sister's name is.",
+        "errors": 2
+      },
+      {
+        "condition": "room",
+        "id": "p02-david-fast",
+        "expected": "Do you see a phone in my hand?",
+        "heard": "Do you see a bug in my head?",
+        "errors": 2
+      },
+      {
+        "condition": "room",
+        "id": "p04-david-normal",
+        "expected": "Which team did I say I root for?",
+        "heard": "Which team did I say I report?",
+        "errors": 2
+      }
+    ]
+  }
+]

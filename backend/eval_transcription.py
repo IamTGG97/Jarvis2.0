@@ -86,6 +86,7 @@ CONFIGS = {
         Config("tiny-b5-prompt", "tiny.en", 5, False, INITIAL_PROMPT),
         Config("base-b1-novad", "base.en", 1, False),
         Config("base-b5-prompt", "base.en", 5, False, INITIAL_PROMPT),
+        Config("base-b5-prompt-vad", "base.en", 5, True, INITIAL_PROMPT),
         Config("small-b5-prompt", "small.en", 5, False, INITIAL_PROMPT),
     ]
 }
@@ -187,7 +188,7 @@ def degrade(
     return np.clip(np.concatenate([pad, out, pad]), -1.0, 1.0)
 
 
-def run_config(config: Config, fixtures: list[dict]) -> dict:
+def run_config(config: Config, fixtures: list[dict], conditions: list[str]) -> dict:
     from faster_whisper import WhisperModel
 
     load_start = time.perf_counter()
@@ -196,7 +197,8 @@ def run_config(config: Config, fixtures: list[dict]) -> dict:
 
     per_condition: dict[str, dict] = {}
     worst: list[dict] = []
-    for cond_name, cond in CONDITIONS.items():
+    for cond_name in conditions:
+        cond = CONDITIONS[cond_name]
         errors = words = 0
         latencies = []
         for index, fixture in enumerate(fixtures):
@@ -236,13 +238,15 @@ def run_config(config: Config, fixtures: list[dict]) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--configs", nargs="*", default=list(CONFIGS), choices=list(CONFIGS))
+    parser.add_argument("--conditions", nargs="*", default=list(CONDITIONS), choices=list(CONDITIONS),
+                        help="only these audio conditions (default: all)")
     args = parser.parse_args()
 
     fixtures = build_fixtures()
-    print(f"{len(fixtures)} fixtures x {len(CONDITIONS)} conditions", flush=True)
+    print(f"{len(fixtures)} fixtures x {len(args.conditions)} conditions", flush=True)
     results = []
     for name in args.configs:
-        result = run_config(CONFIGS[name], fixtures)
+        result = run_config(CONFIGS[name], fixtures, args.conditions)
         results.append(result)
         conds = "  ".join(
             f"{c}: WER {v['wer']:.1%} ({v['median_s']:.2f}s)" for c, v in result["conditions"].items()
