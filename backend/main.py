@@ -1,5 +1,7 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import io
 import json
 import logging
@@ -14,6 +16,7 @@ import httpx
 import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -189,29 +192,62 @@ def _ollama_chat_options() -> dict[str, float | int]:
     return options
 
 
+TokenCallback = Callable[[str], Awaitable[None]]
+
+
+class _OllamaStreamError(Exception):
+    """Ollama reported an error inside the stream (e.g. the runner crashed)."""
+
+
+async def _stream_chat(client: httpx.AsyncClient, url: str, body: dict, on_token: TokenCallback) -> str:
+    """Ollama streams one JSON object per line: {"message": {"content": "..."},
+    "done": false}. Forward each piece as it arrives; return the full text."""
+    parts: list[str] = []
+    async with client.stream("POST", url, json={**body, "stream": True}) as result:
+        result.raise_for_status()
+        async for line in result.aiter_lines():
+            if not line.strip():
+                continue
+            chunk = json.loads(line)
+            if chunk.get("error"):
+                raise _OllamaStreamError(str(chunk["error"]))
+            piece = chunk.get("message", {}).get("content", "")
+            if piece:
+                parts.append(piece)
+                await on_token(piece)
+            if chunk.get("done"):
+                break
+    return "".join(parts)
+
+
 async def _generate_response(
     transcript: str,
     conversation_context: list[dict[str, str]],
     vision_context: str | None = None,
+    on_token: TokenCallback | None = None,
 ) -> str:
+    """Ask the local chat model. With ``on_token``, the answer is streamed and
+    each piece is passed to the callback as soon as Ollama produces it."""
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     model = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
     messages = build_chat_messages(transcript, conversation_context, vision_context)
+    body = {
+        "model": model,
+        "stream": False,
+        "messages": messages,
+        "options": _ollama_chat_options(),
+        "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "0"),
+    }
+    url = f"{base_url}/api/chat"
 
     try:
         async with httpx.AsyncClient(timeout=120) as client:
-            result = await client.post(
-                f"{base_url}/api/chat",
-                json={
-                    "model": model,
-                    "stream": False,
-                    "messages": messages,
-                    "options": _ollama_chat_options(),
-                    "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "0"),
-                },
-            )
-            result.raise_for_status()
-            answer = result.json().get("message", {}).get("content", "").strip()
+            if on_token is not None:
+                answer = (await _stream_chat(client, url, body, on_token)).strip()
+            else:
+                result = await client.post(url, json=body)
+                result.raise_for_status()
+                answer = result.json().get("message", {}).get("content", "").strip()
     except httpx.ConnectError as error:
         logger.warning("Could not connect to the local Ollama service")
         raise HTTPException(
@@ -232,6 +268,16 @@ async def _generate_response(
                 f"Ollama returned HTTP {error.response.status_code}. "
                 f"Make sure the '{model}' model is installed with `ollama pull {model}`."
             ),
+        ) from error
+    except _OllamaStreamError as error:
+        logger.error("Ollama reported an error while streaming: %s", error)
+        raise HTTPException(status_code=502, detail=f"Ollama failed while answering: {error}") from error
+    except httpx.TransportError as error:
+        # The stream broke off partway (e.g. the Ollama runner crashed).
+        logger.exception("Ollama connection failed during the response")
+        raise HTTPException(
+            status_code=502,
+            detail="Ollama stopped responding partway through the answer. Try again.",
         ) from error
     except ValueError as error:
         logger.exception("Ollama returned invalid JSON")
@@ -345,8 +391,13 @@ async def _answer(
     image=None,
     detections: list[reasoning.Detection] | None = None,
     vision_warning: str | None = None,
+    on_token: TokenCallback | None = None,
 ) -> tuple[reasoning.Answer, str | None]:
     """Route the question and answer it. Returns (answer, memory warning).
+
+    ``on_token`` streams the text route's answer as it is generated. The other
+    routes produce their answer in one piece (detector answers are instant; the
+    VLM answer is tidied before it is shown).
 
     Memory: the text route retrieves notes as before. Vision routes answer from
     the frame only (small VLMs get confused by extra text, and retrieval adds
@@ -377,7 +428,7 @@ async def _answer(
         memory = await _retrieve(session_id, transcript)
         memory_warning = memory.warning
         response = await _generate_response(
-            transcript, memory.turns, reasoning.vision_summary(detections)
+            transcript, memory.turns, reasoning.vision_summary(detections), on_token=on_token
         )
         answer = reasoning.Answer(response, "text", False, [], None, decision.reason)
 
@@ -488,9 +539,17 @@ MISSING_TRANSCRIPT = [
 ]
 
 
-@app.post("/api/respond/vision", openapi_extra=VISION_RESPOND_BODY)
-async def respond_vision(request: Request) -> dict:
-    """Answer a spoken question using the camera frame and/or detections.
+@dataclass
+class VisionQuestion:
+    session_id: UUID
+    transcript: str
+    image: object | None
+    detections: list[reasoning.Detection] | None
+    vision_warning: str | None
+
+
+async def _parse_vision_question(request: Request) -> VisionQuestion:
+    """Validate and decode a /api/respond/vision(/stream) request, in memory.
 
     ``multipart/form-data`` fields: ``transcript`` and ``session_id``
     (required), ``detections`` (optional JSON string, the /api/detect result)
@@ -499,7 +558,6 @@ async def respond_vision(request: Request) -> dict:
     database, or logs. If an image comes without detections, the local
     detector runs on it first.
     """
-    started = time.perf_counter()
     form = await read_form_in_memory(request, missing_detail=MISSING_TRANSCRIPT)
     try:
         transcript = form.get("transcript")
@@ -566,9 +624,10 @@ async def respond_vision(request: Request) -> dict:
                 logger.warning("Object detection failed inside respond/vision: %s", error)
                 vision_warning = f"Object detection was unavailable: {error}"
 
-    answer, memory_warning = await _answer(
-        session_id, transcript, image, detections, vision_warning
-    )
+    return VisionQuestion(session_id, transcript, image, detections, vision_warning)
+
+
+def _answer_payload(answer: reasoning.Answer, memory_warning: str | None, started: float) -> dict:
     return {
         "response": answer.response,
         "memory_warning": memory_warning,
@@ -580,3 +639,85 @@ async def respond_vision(request: Request) -> dict:
         "vision_warning": answer.vision_warning,
         "latency_ms": round((time.perf_counter() - started) * 1000),
     }
+
+
+@app.post("/api/respond/vision", openapi_extra=VISION_RESPOND_BODY)
+async def respond_vision(request: Request) -> dict:
+    """Answer a spoken question using the camera frame and/or detections.
+    See ``_parse_vision_question`` for the fields."""
+    started = time.perf_counter()
+    question = await _parse_vision_question(request)
+    answer, memory_warning = await _answer(
+        question.session_id, question.transcript, question.image,
+        question.detections, question.vision_warning,
+    )
+    return _answer_payload(answer, memory_warning, started)
+
+
+# Answers still being generated after their client went away. They finish
+# (and save the turn, like a non-streamed request) instead of being dropped.
+_background_answers: set[asyncio.Task] = set()
+
+
+def _ndjson(event: dict) -> bytes:
+    return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+@app.post("/api/respond/vision/stream", openapi_extra=VISION_RESPOND_BODY)
+async def respond_vision_stream(request: Request) -> StreamingResponse:
+    """Same input and answer as ``/api/respond/vision``, streamed as NDJSON so
+    the UI can show (and speak) the answer while it is being generated.
+
+    One JSON object per line:
+
+    - ``{"type": "delta", "text": "..."}``: the next piece of the answer.
+      Text-route answers arrive token by token; other routes in one piece.
+    - ``{"type": "done", ...}``: the final ``/api/respond/vision`` payload,
+      sent after the turn was saved. Its ``response`` is authoritative.
+    - ``{"type": "error", "status": int, "detail": str}``: the answer failed
+      (same status codes as the non-streamed endpoint). Nothing is saved.
+
+    Invalid requests fail before the stream starts, with a normal HTTP error.
+    """
+    started = time.perf_counter()
+    question = await _parse_vision_question(request)
+    events: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def on_token(piece: str) -> None:
+        await events.put({"type": "delta", "text": piece})
+
+    async def work() -> None:
+        try:
+            answer, memory_warning = await _answer(
+                question.session_id, question.transcript, question.image,
+                question.detections, question.vision_warning, on_token=on_token,
+            )
+            await events.put({"type": "done", **_answer_payload(answer, memory_warning, started)})
+        except HTTPException as error:
+            await events.put({"type": "error", "status": error.status_code, "detail": error.detail})
+        except Exception:  # noqa: BLE001 - the stream must always end with an event
+            logger.exception("Streamed answer failed")
+            await events.put({"type": "error", "status": 500, "detail": "Jarvis hit an unexpected error."})
+
+    task = asyncio.create_task(work())
+    _background_answers.add(task)
+    task.add_done_callback(_background_answers.discard)
+
+    async def stream() -> AsyncIterator[bytes]:
+        streamed = False
+        while True:
+            event = await events.get()
+            if event["type"] == "delta":
+                streamed = True
+            elif event["type"] == "done" and not streamed:
+                # Detector, no-vision and VLM answers come in one piece.
+                yield _ndjson({"type": "delta", "text": event["response"]})
+            yield _ndjson(event)
+            if event["type"] != "delta":
+                return
+
+    return StreamingResponse(
+        stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
