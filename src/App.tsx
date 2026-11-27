@@ -10,9 +10,10 @@ import {
   type VisionState,
 } from './detection'
 import { fetchSessionTurns, SESSION_STORAGE_KEY } from './sessionsApi'
+import { SentenceChunker, Speaker, type Segment, type SynthLike, type UtteranceLike } from './speech'
 import { createVad, frameRms } from './vad'
 import {
-  askVision,
+  askVisionStream,
   buildVisionForm,
   previewUsesVisionModel,
   RespondError,
@@ -24,6 +25,22 @@ import {
 // The captured still, kept in memory only (never stored or saved). Phase 4 can
 // send this same JPEG to a vision-language model instead of re-capturing.
 type CapturedFrame = { frameId: number; blob: Blob; width: number; height: number; capturedAt: number }
+
+const VOICE_STORAGE_KEY = 'jarvis-voice-replies'
+
+function readVoicePreference(): boolean {
+  try {
+    return window.localStorage.getItem(VOICE_STORAGE_KEY) !== 'off'
+  } catch {
+    return true
+  }
+}
+
+function browserSynth(): SynthLike | null {
+  return typeof window !== 'undefined' && 'speechSynthesis' in window
+    ? (window.speechSynthesis as unknown as SynthLike)
+    : null
+}
 
 function App() {
   const [sessionId, setSessionId] = useState(() => {
@@ -77,6 +94,43 @@ function App() {
   const frameDetectionRef = useRef<{ frameId: number; promise: Promise<DetectionResult | null> } | null>(null)
   // The backend runs one detection at a time, so requests are chained.
   const detectChainRef = useRef<Promise<unknown>>(Promise.resolve())
+  // Phase 6: spoken replies with a local voice, one sentence at a time.
+  const [voiceOn, setVoiceOn] = useState(readVoicePreference)
+  const [voiceAvailable, setVoiceAvailable] = useState(false)
+  // The sentence being spoken right now (character offsets into `response`).
+  const [spokenSegment, setSpokenSegment] = useState<Segment | null>(null)
+  const speakerRef = useRef<Speaker | null>(null)
+  if (speakerRef.current === null) {
+    speakerRef.current = new Speaker(
+      browserSynth(),
+      (text) => new SpeechSynthesisUtterance(text) as unknown as UtteranceLike,
+      { onSegmentStart: setSpokenSegment, onIdle: () => setSpokenSegment(null) },
+    )
+  }
+
+  useEffect(() => {
+    const speaker = speakerRef.current
+    const synth = browserSynth()
+    if (!speaker || !synth) return
+    // Voices load asynchronously in Chrome and Edge.
+    const refresh = () => setVoiceAvailable(speaker.available)
+    refresh()
+    window.speechSynthesis.addEventListener('voiceschanged', refresh)
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', refresh)
+      speaker.stop()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (speakerRef.current) speakerRef.current.enabled = voiceOn
+    if (!voiceOn) speakerRef.current?.stop()
+    try {
+      window.localStorage.setItem(VOICE_STORAGE_KEY, voiceOn ? 'on' : 'off')
+    } catch {
+      // Storage can be blocked; the toggle still works for this page.
+    }
+  }, [voiceOn])
 
   function startFrameDetection(canvas: HTMLCanvasElement) {
     const frameId = ++frameIdRef.current
@@ -117,6 +171,7 @@ function App() {
 
   async function switchSession(nextSessionId: string) {
     const switchId = ++sessionSwitchRef.current
+    speakerRef.current?.stop()
     window.localStorage.setItem(SESSION_STORAGE_KEY, nextSessionId)
     setSessionId(nextSessionId)
     setTranscript('')
@@ -222,18 +277,35 @@ function App() {
       void previewUsesVisionModel(words, detection, Boolean(frame)).then((usesVisionModel) => {
         setWaiting((current) => (current && current.id === answerId ? { ...current, usesVisionModel } : current))
       })
+      // Phase 6: the answer streams in. Text appears as it is generated, and
+      // each finished sentence is spoken while the next one is still coming.
+      const speaker = speakerRef.current
+      speaker?.stop()
+      const chunker = new SentenceChunker()
+      let streamed = ''
+      const onDelta = (piece: string) => {
+        if (answerId !== answerCountRef.current) return
+        if (!streamed) setWaiting(null) // the first words replace "Thinking"
+        streamed += piece
+        setResponse(streamed)
+        for (const segment of chunker.push(streamed)) speaker?.say(segment)
+      }
       let answer
       try {
-        answer = await askVision(
+        answer = await askVisionStream(
           buildVisionForm(words, sessionId, detection, frame?.blob ?? null),
-          { signal: controller.signal },
+          { signal: controller.signal, onDelta },
         )
       } finally {
         if (respondAbortRef.current === controller) respondAbortRef.current = null
         setWaiting(null)
       }
       if (answerId !== answerCountRef.current) return
-      setResponse(answer.response.trim())
+      const rest = chunker.flush(streamed)
+      if (rest) speaker?.say(rest)
+      // The streamed text is the answer; fall back to the final payload if
+      // nothing streamed (keeps spoken-sentence offsets valid).
+      if (!streamed.trim()) setResponse(answer.response.trim())
       setMemoryWarning(answer.memory_warning || '')
       setVisionWarning(answer.vision_warning || '')
       setAnswerTag(routeTag(answer))
@@ -244,6 +316,8 @@ function App() {
         : null)
       setSpeechMessage('')
     } catch (error) {
+      // A failure partway through: stop speaking a half answer.
+      speakerRef.current?.stop()
       if (error instanceof RespondError && error.kind === 'cancelled') {
         setSpeechMessage('Stopped waiting. Jarvis may still finish in the background, so the next camera question can be slow.')
       } else {
@@ -307,6 +381,9 @@ function App() {
       return
     }
     if (speechState === 'transcribing' || speechState === 'thinking') return
+    // Barge-in: pressing the mic interrupts Jarvis, so the mic doesn't record
+    // Jarvis's own voice.
+    speakerRef.current?.stop()
 
     const video = videoRef.current
     const canvas = canvasRef.current
@@ -444,7 +521,13 @@ function App() {
             {response && (
               <p className="voice-turn voice-turn-answer">
                 <span>Jarvis</span>
-                {response}
+                {spokenSegment && spokenSegment.end <= response.length ? (
+                  <>
+                    {response.slice(0, spokenSegment.start)}
+                    <mark className="spoken-sentence">{response.slice(spokenSegment.start, spokenSegment.end)}</mark>
+                    {response.slice(spokenSegment.end)}
+                  </>
+                ) : response}
               </p>
             )}
             {response && answerTag && (
@@ -488,6 +571,23 @@ function App() {
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3m-4 0h8" /></svg>
           )}
           <span className="sr-only">{speechState === 'listening' ? 'Listening' : speechState === 'transcribing' ? 'Transcribing' : speechState === 'thinking' ? 'Thinking' : 'Microphone idle'}</span>
+        </button>
+
+        <button
+          className={`voice-toggle${voiceOn && voiceAvailable ? ' is-on' : ''}`}
+          type="button"
+          onClick={() => setVoiceOn((on) => !on)}
+          disabled={!voiceAvailable}
+          aria-pressed={voiceOn && voiceAvailable}
+          aria-label={voiceAvailable ? (voiceOn ? 'Mute spoken replies' : 'Turn on spoken replies') : 'Spoken replies unavailable: no voice installed on this computer'}
+          title={voiceAvailable ? (voiceOn ? 'Spoken replies on (local voice)' : 'Spoken replies off') : 'No local voice installed, so replies are text only'}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" />
+            {voiceOn && voiceAvailable
+              ? <path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" />
+              : <path d="M16 9.5l5 5m0-5l-5 5" />}
+          </svg>
         </button>
 
         <footer className="wordmark">JARVIS <span>2.0</span></footer>

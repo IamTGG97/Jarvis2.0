@@ -115,6 +115,109 @@ export async function askVision(
   return body
 }
 
+/**
+ * Phase 6: POST the question to /api/respond/vision/stream and call `onDelta`
+ * with each piece of the answer as it is generated. Resolves to the final
+ * answer (the same shape as askVision). Throws RespondError, including when
+ * the model fails partway through the stream.
+ */
+export async function askVisionStream(
+  form: FormData,
+  options: {
+    onDelta: (piece: string) => void
+    signal?: AbortSignal
+    fetcher?: typeof fetch
+    timeoutMs?: number
+  },
+): Promise<VisionAnswer> {
+  const fetcher = options.fetcher ?? fetch
+  const timeoutMs = options.timeoutMs ?? RESPOND_TIMEOUT_MS
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
+  const onCancel = () => controller.abort()
+  options.signal?.addEventListener('abort', onCancel)
+  if (options.signal?.aborted) controller.abort()
+  const interrupted = () => {
+    if (timedOut) return new RespondError(`No answer after ${Math.round(timeoutMs / 60_000 * 10) / 10} minutes. The computer may be low on memory.`, 'timeout')
+    if (controller.signal.aborted) return new RespondError('Stopped waiting for the answer.', 'cancelled')
+    return new RespondError('Lost the connection to the Jarvis backend while it was answering.', 'network')
+  }
+
+  try {
+    let response: Response
+    try {
+      response = await fetcher('/api/respond/vision/stream', { method: 'POST', body: form, signal: controller.signal })
+    } catch {
+      if (timedOut || controller.signal.aborted) throw interrupted()
+      throw new RespondError('Jarvis backend not reachable. Is it running?', 'network')
+    }
+
+    if (!response.ok) {
+      let body: unknown = null
+      try { body = await response.json() } catch { body = null }
+      const detail = detailText((body as { detail?: unknown } | null)?.detail)
+      throw new RespondError(detail || `Local AI response failed (HTTP ${response.status}).`, 'http', response.status)
+    }
+    if (!response.body) throw new RespondError('This browser cannot read streamed answers.', 'bad-response')
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffered = ''
+    for (;;) {
+      let chunk: ReadableStreamReadResult<Uint8Array>
+      try {
+        chunk = await reader.read()
+      } catch {
+        throw interrupted()
+      }
+      buffered += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !chunk.done })
+      let newline: number
+      while ((newline = buffered.indexOf('\n')) >= 0) {
+        const line = buffered.slice(0, newline).trim()
+        buffered = buffered.slice(newline + 1)
+        if (!line) continue
+        const final = handleStreamEvent(line, options.onDelta)
+        if (final) {
+          void reader.cancel().catch(() => undefined)
+          return final
+        }
+      }
+      if (chunk.done) {
+        const final = buffered.trim() ? handleStreamEvent(buffered.trim(), options.onDelta) : null
+        if (final) return final
+        throw new RespondError('The answer stream ended unexpectedly.', 'bad-response')
+      }
+    }
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onCancel)
+  }
+}
+
+/** One NDJSON line: returns the final answer on "done", null otherwise. */
+function handleStreamEvent(line: string, onDelta: (piece: string) => void): VisionAnswer | null {
+  let event: { type?: unknown; text?: unknown; status?: unknown; detail?: unknown }
+  try {
+    event = JSON.parse(line)
+  } catch {
+    throw new RespondError('Unexpected data in the answer stream.', 'bad-response')
+  }
+  if (event.type === 'delta') {
+    if (typeof event.text === 'string' && event.text) onDelta(event.text)
+    return null
+  }
+  if (event.type === 'error') {
+    const status = typeof event.status === 'number' ? event.status : undefined
+    throw new RespondError(detailText(event.detail) || 'Local AI response failed.', 'http', status)
+  }
+  if (event.type === 'done') {
+    if (!isVisionAnswer(event)) throw new RespondError('Unexpected final answer in the stream.', 'bad-response')
+    return event
+  }
+  return null // ignore unknown event types (forward compatible)
+}
+
 export type RouteTag = { text: string; tone: 'vision' | 'memory' | 'warning'; title: string }
 
 /** Small tag that says plainly where the answer came from. */

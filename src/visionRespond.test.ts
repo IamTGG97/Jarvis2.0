@@ -3,6 +3,7 @@
 import type { DetectionResult } from './detection.js'
 import {
   askVision,
+  askVisionStream,
   buildVisionForm,
   formatElapsed,
   RespondError,
@@ -192,6 +193,75 @@ async function main() {
     equal(await previewUsesVisionModel('q', null, false, failing), null)
     const offline = (async () => { throw new TypeError('Failed to fetch') }) as unknown as typeof fetch
     equal(await previewUsesVisionModel('q', null, false, offline), null)
+  })
+
+  // A streamed body delivered in arbitrary byte chunks (lines can split anywhere).
+  function streamResponse(chunks: string[], status = 200, failAfter?: number): Response {
+    const encoder = new TextEncoder()
+    let index = 0
+    const reader = {
+      read: async () => {
+        if (failAfter !== undefined && index === failAfter) throw new TypeError('network error')
+        if (index >= chunks.length) return { done: true, value: undefined }
+        return { done: false, value: encoder.encode(chunks[index++]) }
+      },
+      cancel: async () => undefined,
+    }
+    return { ok: status < 300, status, body: { getReader: () => reader }, json: async () => ({}) } as unknown as Response
+  }
+  const line = (event: object) => JSON.stringify(event) + '\n'
+  const TEXT_ANSWER = { ...ANSWER, route: 'text', response: 'Paris is the capital.', used_vision: false, objects_referenced: [] }
+
+  await test('askVisionStream delivers pieces in order and returns the final answer', async () => {
+    let url = ''
+    const raw = line({ type: 'delta', text: 'Paris ' }) + line({ type: 'delta', text: 'is the capital.' }) + line({ type: 'done', ...TEXT_ANSWER })
+    // Split mid-line and mid-character boundaries.
+    const chunks = [raw.slice(0, 7), raw.slice(7, 40), raw.slice(40)]
+    const fetcher = (async (input: string) => { url = input; return streamResponse(chunks) }) as unknown as typeof fetch
+    const pieces: string[] = []
+    const answer = await askVisionStream(new FormData(), { fetcher, onDelta: (p) => pieces.push(p) })
+    equal(url, '/api/respond/vision/stream')
+    equal(pieces, ['Paris ', 'is the capital.'])
+    equal(answer.response, 'Paris is the capital.')
+    equal(answer.route, 'text')
+  })
+
+  await test('askVisionStream handles a final line without a trailing newline', async () => {
+    const raw = line({ type: 'delta', text: 'Hi.' }) + JSON.stringify({ type: 'done', ...TEXT_ANSWER })
+    const fetcher = (async () => streamResponse([raw])) as unknown as typeof fetch
+    const answer = await askVisionStream(new FormData(), { fetcher, onDelta: () => undefined })
+    equal(answer.route, 'text')
+  })
+
+  await test('askVisionStream turns an error event into a RespondError, after earlier pieces', async () => {
+    const raw = line({ type: 'delta', text: 'Once upon ' }) + line({ type: 'error', status: 502, detail: 'Ollama stopped responding partway through the answer.' })
+    const fetcher = (async () => streamResponse([raw])) as unknown as typeof fetch
+    const pieces: string[] = []
+    await expectError(askVisionStream(new FormData(), { fetcher, onDelta: (p) => pieces.push(p) }), 'http', 'partway')
+    equal(pieces, ['Once upon '])
+  })
+
+  await test('askVisionStream reports validation errors before the stream', async () => {
+    const fetcher = (async () => jsonResponse(422, { detail: [{ msg: 'Field required' }] })) as unknown as typeof fetch
+    await expectError(askVisionStream(new FormData(), { fetcher, onDelta: () => undefined }), 'http', 'Field required')
+  })
+
+  await test('askVisionStream: stream that ends without done, bad JSON, or drops', async () => {
+    const noDone = (async () => streamResponse([line({ type: 'delta', text: 'Hi' })])) as unknown as typeof fetch
+    await expectError(askVisionStream(new FormData(), { fetcher: noDone, onDelta: () => undefined }), 'bad-response', 'ended unexpectedly')
+    const garbage = (async () => streamResponse(['not json\n'])) as unknown as typeof fetch
+    await expectError(askVisionStream(new FormData(), { fetcher: garbage, onDelta: () => undefined }), 'bad-response')
+    const drop = (async () => streamResponse([line({ type: 'delta', text: 'Hi' }), 'x'], 200, 1)) as unknown as typeof fetch
+    await expectError(askVisionStream(new FormData(), { fetcher: drop, onDelta: () => undefined }), 'network', 'Lost the connection')
+  })
+
+  await test('askVisionStream: unreachable backend and user cancel', async () => {
+    const offline = (async () => { throw new TypeError('Failed to fetch') }) as unknown as typeof fetch
+    await expectError(askVisionStream(new FormData(), { fetcher: offline, onDelta: () => undefined }), 'network', 'not reachable')
+    const user = new AbortController()
+    const pending = askVisionStream(new FormData(), { fetcher: hanging, signal: user.signal, onDelta: () => undefined })
+    user.abort()
+    await expectError(pending, 'cancelled')
   })
 
   await test('formatElapsed', () => {
