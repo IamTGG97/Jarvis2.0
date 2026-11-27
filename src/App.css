@@ -174,9 +174,18 @@
 }
 
 .microphone-button.is-listening {
+  --mic-level: 0;
   border-color: #ffb19e;
   background: #e85f4a70;
-  box-shadow: 0 0 0 7px #ff765b20, 0 8px 28px #0002;
+  /* Live input level: the ring grows when the mic hears sound. */
+  box-shadow:
+    0 0 0 calc(4px + var(--mic-level) * 18px) #ff765b33,
+    0 8px 28px #0002;
+  transition: box-shadow 80ms linear;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .microphone-button.is-listening { transition: none; }
 }
 
 .microphone-button svg {

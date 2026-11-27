@@ -10,6 +10,7 @@ import {
   type VisionState,
 } from './detection'
 import { fetchSessionTurns, SESSION_STORAGE_KEY } from './sessionsApi'
+import { createVad, frameRms } from './vad'
 import {
   askVision,
   buildVisionForm,
@@ -40,9 +41,11 @@ function App() {
   const audioContextRef = useRef<AudioContext | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
   const speechFrameRef = useRef<number | null>(null)
-  const silenceTimerRef = useRef<number | null>(null)
-  const detectedSpeechRef = useRef(false)
   const isRecordingRef = useRef(false)
+  // Set when the VAD gave up without hearing speech: skip transcription.
+  const discardRecordingRef = useRef(false)
+  // The mic button shows the live input level via a CSS variable (no re-render).
+  const micButtonRef = useRef<HTMLButtonElement>(null)
   const [cameraStatus, setCameraStatus] = useState<'requesting' | 'active' | 'error'>('requesting')
   const [cameraMessage, setCameraMessage] = useState('Waiting for camera permission')
   const [isVideoReady, setIsVideoReady] = useState(false)
@@ -157,15 +160,17 @@ function App() {
 
   useEffect(() => () => respondAbortRef.current?.abort(), [])
 
-  const finishUtterance = () => {
+  const finishUtterance = (discard = false) => {
     if (!isRecordingRef.current) return
     isRecordingRef.current = false
-    if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current)
-    silenceTimerRef.current = null
+    discardRecordingRef.current = discard
     if (speechFrameRef.current !== null) cancelAnimationFrame(speechFrameRef.current)
     speechFrameRef.current = null
-    setSpeechState('transcribing')
-    setSpeechMessage('Transcribing')
+    micButtonRef.current?.style.setProperty('--mic-level', '0')
+    if (!discard) {
+      setSpeechState('transcribing')
+      setSpeechMessage('Transcribing')
+    }
     recorderRef.current?.stop()
     microphoneStreamRef.current?.getTracks().forEach((track) => track.stop())
     microphoneStreamRef.current = null
@@ -287,7 +292,6 @@ function App() {
 
     return () => {
       isCurrent = false
-      if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current)
       if (speechFrameRef.current !== null) cancelAnimationFrame(speechFrameRef.current)
       recorderRef.current?.stream.getTracks().forEach((track) => track.stop())
       cameraStream?.getTracks().forEach((track) => track.stop())
@@ -321,7 +325,18 @@ function App() {
     startFrameDetection(canvas)
 
     try {
-      microphoneStreamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+      // Ask the browser for its speech processing explicitly: noise suppression
+      // and echo cancellation clean the signal, and automatic gain control
+      // lifts a quiet laptop mic to a usable level.
+      microphoneStreamRef.current = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      })
       if (!('MediaRecorder' in window)) throw new Error('Audio recording is not supported in this browser')
 
       const recorder = new MediaRecorder(microphoneStreamRef.current)
@@ -336,6 +351,12 @@ function App() {
         if (event.data.size > 0) audioChunksRef.current.push(event.data)
       }
       recorder.onstop = () => {
+        if (discardRecordingRef.current) {
+          audioChunksRef.current = []
+          setSpeechState('idle')
+          setSpeechMessage("I didn't hear anything. Check that the right microphone is selected, then tap and speak a little closer.")
+          return
+        }
         const audio = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
         void transcribeBatch(audio)
       }
@@ -346,23 +367,27 @@ function App() {
       audioContextRef.current = audioContext
       const source = audioContext.createMediaStreamSource(microphoneStreamRef.current)
       const analyser = audioContext.createAnalyser()
-      analyser.fftSize = 512
+      analyser.fftSize = 1024
       source.connect(analyser)
-      const samples = new Uint8Array(analyser.fftSize)
-      detectedSpeechRef.current = false
+      // Float samples: the old 8-bit reading rounded quiet speech to silence.
+      const samples = new Float32Array(analyser.fftSize)
+      const vad = createVad()
+      discardRecordingRef.current = false
       setSpeechState('listening')
       setSpeechMessage('Listening')
 
       const detectVoiceActivity = () => {
-        analyser.getByteTimeDomainData(samples)
-        const rms = Math.sqrt(samples.reduce((total, sample) => total + (sample - 128) ** 2, 0) / samples.length)
-        if (rms > 8) {
-          detectedSpeechRef.current = true
-          setSpeechMessage('Listening')
-          if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current)
-          silenceTimerRef.current = null
-        } else if (detectedSpeechRef.current && silenceTimerRef.current === null) {
-          silenceTimerRef.current = window.setTimeout(finishUtterance, 1200)
+        analyser.getFloatTimeDomainData(samples)
+        const step = vad.update(frameRms(samples), performance.now())
+        micButtonRef.current?.style.setProperty('--mic-level', step.level.toFixed(2))
+        if (step.event === 'speech') {
+          setSpeechMessage('Listening… (pause when you are done)')
+        } else if (step.event === 'end' || step.event === 'max-length') {
+          finishUtterance()
+          return
+        } else if (step.event === 'no-speech') {
+          finishUtterance(true)
+          return
         }
         if (recorder.state === 'recording') speechFrameRef.current = requestAnimationFrame(detectVoiceActivity)
       }
@@ -447,6 +472,7 @@ function App() {
         )}
 
         <button
+          ref={micButtonRef}
           className={`microphone-button${speechState === 'listening' ? ' is-listening' : ''}`}
           type="button"
           onClick={() => void toggleMicrophone()}
