@@ -8,6 +8,7 @@ import {
   formatElapsed,
   RespondError,
   routeTag,
+  safeSources,
   OFFER_STOP_MS,
   previewUsesVisionModel,
   SLOW_ANSWER_MS,
@@ -162,6 +163,11 @@ async function main() {
     equal(routeTag({ ...ANSWER, route: 'vlm', confidence: 'low', vision_warning: 'timed out' }).tone, 'warning')
     equal(routeTag({ ...ANSWER, route: 'text', confidence: null }).text, 'From memory')
     equal(routeTag({ ...ANSWER, route: 'no_vision', confidence: null }).text, 'No camera data')
+    equal(routeTag({ ...ANSWER, route: 'web', confidence: 'medium' }).text, 'Searched the web · medium confidence')
+    equal(routeTag({ ...ANSWER, route: 'web', confidence: null }).tone, 'vision')
+    const failedSearch = routeTag({ ...ANSWER, route: 'web', confidence: null, web_warning: 'offline' })
+    equal(failedSearch.text, 'Web search unavailable')
+    equal(failedSearch.tone, 'warning')
     equal(routeTag({ ...ANSWER, route: 'remember', confidence: null }).text, 'Saved to memory')
     equal(routeTag({ ...ANSWER, route: 'remember', confidence: null }).tone, 'memory')
     // The debug reason is only a tooltip.
@@ -264,6 +270,25 @@ async function main() {
     const pending = askVisionStream(new FormData(), { fetcher: hanging, signal: user.signal, onDelta: () => undefined })
     user.abort()
     await expectError(pending, 'cancelled')
+  })
+
+  await test('safeSources keeps only plain web links, at most four', () => {
+    const good = { title: 'Back Market', url: 'https://www.backmarket.com/p?x=1', site: 'Back Market' }
+    equal(safeSources([good]), [good])
+    equal(safeSources(undefined), [])
+    equal(safeSources('nope'), [])
+    equal(safeSources([
+      { title: 'x', url: 'javascript:alert(1)', site: 'Evil' },
+      { title: 'x', url: 'data:text/html,<script>', site: 'Evil' },
+      { title: 'x', url: 'file:///C:/secret', site: 'Evil' },
+      { title: 'x', url: 'not a url', site: 'Evil' },
+      { title: 'x', url: 5, site: 'Evil' },
+      { title: 'x', url: 'https://ok.example.com/', site: 5 },
+      null, 7,
+    ]), [])
+    equal(safeSources([{ url: 'http://example.com', site: 'Example' }])[0].title, 'Example', 'title falls back to the site')
+    const many = Array.from({ length: 9 }, (_, i) => ({ title: `t${i}`, url: `https://example.com/${i}`, site: 's' }))
+    equal(safeSources(many).length, 4)
   })
 
   await test('formatElapsed', () => {

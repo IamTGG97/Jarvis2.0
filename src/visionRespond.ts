@@ -5,7 +5,10 @@
 
 import type { DetectionBox, DetectionResult } from './detection'
 
-export type AnswerRoute = 'text' | 'remember' | 'detections' | 'vlm' | 'no_vision'
+export type AnswerRoute = 'text' | 'remember' | 'web' | 'detections' | 'vlm' | 'no_vision'
+
+/** A web page the answer came from (web route). */
+export type WebSource = { title: string; url: string; site: string }
 
 export type ReferencedObject = {
   label: string // natural word ("phone")
@@ -24,7 +27,35 @@ export type VisionAnswer = {
   confidence: 'high' | 'medium' | 'low' | null
   reason: string // debug text: tooltip only, never shown as the answer
   vision_warning: string | null
+  sources?: WebSource[] // web route: the pages the answer came from
+  web_warning?: string | null // web route: why the search could not be done
   latency_ms: number
+}
+
+const MAX_SOURCES = 4
+
+/**
+ * The sources to show as links. Only plain http(s) links are kept, so a
+ * malformed or hostile entry can never become a `javascript:` link.
+ */
+export function safeSources(sources: unknown): WebSource[] {
+  if (!Array.isArray(sources)) return []
+  const safe: WebSource[] = []
+  for (const item of sources) {
+    if (safe.length >= MAX_SOURCES) break
+    if (!item || typeof item !== 'object') continue
+    const { title, url, site } = item as Partial<WebSource>
+    if (typeof url !== 'string' || typeof site !== 'string') continue
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      continue
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue
+    safe.push({ title: typeof title === 'string' && title ? title : site, url: parsed.href, site })
+  }
+  return safe
 }
 
 // The VLM route can take minutes on the 2-core laptop (two attempts of up to
@@ -62,7 +93,7 @@ function detailText(detail: unknown): string {
   return ''
 }
 
-const ROUTES: AnswerRoute[] = ['text', 'remember', 'detections', 'vlm', 'no_vision']
+const ROUTES: AnswerRoute[] = ['text', 'remember', 'web', 'detections', 'vlm', 'no_vision']
 
 function isVisionAnswer(value: unknown): value is VisionAnswer {
   if (!value || typeof value !== 'object') return false
@@ -221,7 +252,7 @@ function handleStreamEvent(line: string, onDelta: (piece: string) => void): Visi
 export type RouteTag = { text: string; tone: 'vision' | 'memory' | 'warning'; title: string }
 
 /** Small tag that says plainly where the answer came from. */
-export function routeTag(answer: Pick<VisionAnswer, 'route' | 'confidence' | 'vision_warning' | 'reason'>): RouteTag {
+export function routeTag(answer: Pick<VisionAnswer, 'route' | 'confidence' | 'vision_warning' | 'reason'> & { web_warning?: string | null }): RouteTag {
   const confidence = answer.confidence ? ` · ${answer.confidence} confidence` : ''
   const debug = answer.reason ? ` (${answer.reason})` : ''
   switch (answer.route) {
@@ -235,6 +266,10 @@ export function routeTag(answer: Pick<VisionAnswer, 'route' | 'confidence' | 'vi
         : { text: `Looked closely${confidence}`, tone: 'vision', title: `Answered by the local vision model looking at the captured frame.${debug}` }
     case 'no_vision':
       return { text: 'No camera data', tone: 'warning', title: `The question needed the camera, but no frame or detections were sent.${debug}` }
+    case 'web':
+      return answer.web_warning
+        ? { text: 'Web search unavailable', tone: 'warning', title: `The web search could not be done, so nothing was looked up.${debug}` }
+        : { text: `Searched the web${confidence}`, tone: 'vision', title: `Answered from web search results; only the search words left this computer.${debug}` }
     case 'remember':
       return { text: 'Saved to memory', tone: 'memory', title: `You told Jarvis a fact, so it was saved to this conversation's memory.${debug}` }
     default:

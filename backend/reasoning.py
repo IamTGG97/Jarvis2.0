@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 import httpx
 from PIL import Image
 
+import lookup
 import statements
 from vision import COCO_LABELS
 
@@ -279,12 +280,13 @@ class Detection:
 
 @dataclass
 class RouteDecision:
-    route: str  # "text" | "remember" | "detections" | "vlm" | "no_vision"
+    route: str  # "text" | "remember" | "web" | "detections" | "vlm" | "no_vision"
     intent: str  # "chat" | "count" | "list" | "locate" | "presence" | "attribute"
     reason: str
     target_labels: list[str] = field(default_factory=list)
     unknown_target: str | None = None  # an object the detector has no class for
     text: str = ""  # the normalized question
+    lookup: lookup.LookupIntent | None = None  # set on the "web" route
 
 
 @dataclass
@@ -296,6 +298,8 @@ class Answer:
     confidence: str | None  # "high" | "medium" | "low" | None (text route)
     reason: str
     vision_warning: str | None = None
+    sources: list[dict] = field(default_factory=list)  # web route: {title, url, site}
+    web_warning: str | None = None  # web route: why the search could not be done
 
 
 class VlmError(RuntimeError):
@@ -524,6 +528,9 @@ def _route(
     detections: list[Detection] | None,
 ) -> RouteDecision:
     text = _normalize(question)
+    intent = lookup.detect(question)
+    if intent is not None:
+        return RouteDecision("web", "lookup", f"{intent.kind} lookup on the web", lookup=intent)
     if not is_vision_question(question, detections, has_image):
         if statements.is_statement(question):
             return RouteDecision("remember", "chat", "a fact about the user to remember")

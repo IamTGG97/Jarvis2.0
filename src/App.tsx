@@ -18,7 +18,9 @@ import {
   previewUsesVisionModel,
   RespondError,
   routeTag,
+  safeSources,
   waitingMessage,
+  type WebSource,
   type RouteTag,
 } from './visionRespond'
 
@@ -75,6 +77,9 @@ function App() {
   // Where the last answer came from ("Looked at camera", "From memory", ...).
   const [answerTag, setAnswerTag] = useState<RouteTag | null>(null)
   const [visionWarning, setVisionWarning] = useState('')
+  // Web lookups: the pages the answer came from, and why a search could not be done.
+  const [answerSources, setAnswerSources] = useState<WebSource[]>([])
+  const [webWarning, setWebWarning] = useState('')
   const [answerHighlight, setAnswerHighlight] = useState<AnswerHighlight | null>(null)
   // Waiting for /api/respond/vision: start time (for the "Looking closely" timer)
   // and whether a frame was sent. The ticker re-renders once a second.
@@ -198,6 +203,8 @@ function App() {
   function clearAnswerDetails() {
     setAnswerTag(null)
     setVisionWarning('')
+    setAnswerSources([])
+    setWebWarning('')
     setAnswerHighlight(null)
   }
 
@@ -308,6 +315,8 @@ function App() {
       if (!streamed.trim()) setResponse(answer.response.trim())
       setMemoryWarning(answer.memory_warning || '')
       setVisionWarning(answer.vision_warning || '')
+      setAnswerSources(safeSources(answer.sources))
+      setWebWarning(answer.web_warning || '')
       setAnswerTag(routeTag(answer))
       const frameWidth = detection?.image_width ?? frame?.width ?? 0
       const frameHeight = detection?.image_height ?? frame?.height ?? 0
@@ -535,6 +544,16 @@ function App() {
                 <span className={`route-tag is-${answerTag.tone}`} title={answerTag.title}>{answerTag.text}</span>
               </p>
             )}
+            {response && answerSources.length > 0 && (
+              <p className="answer-sources">
+                <span>Sources</span>
+                {answerSources.map((source) => (
+                  <a key={source.url} href={source.url} target="_blank" rel="noopener noreferrer" title={source.title}>
+                    {source.site}
+                  </a>
+                ))}
+              </p>
+            )}
             {waitStatus && (
               <div className={`answer-waiting${waitStatus.closeLook ? ' is-slow' : ''}`}>
                 <i aria-hidden="true" />
@@ -549,6 +568,7 @@ function App() {
               </div>
             )}
             {visionWarning && <p className="voice-status voice-warning voice-warning-small" title={visionWarning}>Camera: {visionWarning}</p>}
+            {webWarning && <p className="voice-status voice-warning voice-warning-small" title={webWarning}>Web: {webWarning}</p>}
             {memoryWarning && <p className="voice-status voice-warning voice-warning-small">{memoryWarning}</p>}
             {speechMessage && <p className="voice-status">{speechMessage}</p>}
           </div>

@@ -22,9 +22,11 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUpload
 
+import lookup
 import reasoning
 import statements
 import vision
+import web_search
 from database import initialize_database
 from memory import remember_turn, retrieve_memory
 from memory_prompt import build_chat_messages
@@ -411,6 +413,35 @@ async def _answer_with_vlm(
     )
 
 
+async def _answer_with_web(decision: reasoning.RouteDecision) -> reasoning.Answer:
+    """Look the question up on the web and answer from the results (no language
+    model, so nothing is invented). Only the search words leave this computer.
+    A search that can't be done is reported plainly, never replaced by a guess."""
+    intent = decision.lookup
+    assert intent is not None  # the router only picks "web" with an intent
+
+    def reply(text, *, sources=None, confidence=None, warning=None):
+        return reasoning.Answer(
+            text, "web", False, [], confidence, decision.reason,
+            sources=sources or [], web_warning=warning,
+        )
+
+    if not web_search.web_search_enabled():
+        return reply(
+            "Web search is turned off, so I can't look that up. Everything stays on this computer.",
+            warning="Web search is turned off (WEB_SEARCH_ENABLED=off).",
+        )
+    if intent.needs_item:
+        return reply(lookup.needs_item_answer(intent))
+    try:
+        results = await web_search.search_web(intent.query)
+    except web_search.WebSearchError as error:
+        logger.warning("Web lookup failed: %s", error)
+        return reply(f"I couldn't search the web just now. {error}", warning=str(error))
+    result = lookup.compose(intent, results)
+    return reply(result.text, sources=result.sources, confidence=result.confidence)
+
+
 async def _answer(
     session_id: UUID,
     transcript: str,
@@ -448,6 +479,8 @@ async def _answer(
         answer = await _answer_with_vlm(
             transcript, decision, image, detections or [], detector_answer
         )
+    elif decision.route == "web":
+        answer = await _answer_with_web(decision)
     elif decision.route == "remember":
         # A plain fact about the user: acknowledge it directly. The turn is saved
         # below, so "I'll remember that" is true whenever this answer is returned.
@@ -466,6 +499,10 @@ async def _answer(
 
     assert answer is not None
     answer.vision_warning = answer.vision_warning or vision_warning
+    if answer.route == "web" and answer.web_warning:
+        # A search that could not be done is not an answer worth remembering:
+        # a later "what did you say?" must not recall a failure as if it were one.
+        return answer, memory_warning
     save_warning = await _save(session_id, transcript, answer.response)
     return answer, memory_warning or save_warning
 
@@ -669,6 +706,8 @@ def _answer_payload(answer: reasoning.Answer, memory_warning: str | None, starte
         "confidence": answer.confidence,
         "reason": answer.reason,
         "vision_warning": answer.vision_warning,
+        "sources": answer.sources,
+        "web_warning": answer.web_warning,
         "latency_ms": round((time.perf_counter() - started) * 1000),
     }
 

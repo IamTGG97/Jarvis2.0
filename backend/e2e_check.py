@@ -288,6 +288,23 @@ def main() -> int:
         runner.ask("memory-of-vision", "Where did you say the bottle was?", "text",
                    check=contains_any("right", "screen"))
         runner.respond_json("What did I tell you my favorite drink was?")
+        # web lookups (real internet; searches are spaced 6 s apart by the backend)
+        def has_sources(body: dict) -> str | None:
+            sources = body.get("sources") or []
+            if not sources:
+                return "no sources"
+            if any(not str(s.get("url", "")).startswith(("http://", "https://")) for s in sources):
+                return "a source is not a web link"
+            return None
+
+        runner.ask("web-price", "How much does the Sony WH-1000XM5 cost?", "web",
+                   frame=False, send_detections=False,
+                   check=contains_any("$", "none of the results showed a clear price"),
+                   extra=has_sources)
+        runner.ask("web-lookup", "Look up the Eiffel Tower", "web", frame=False, send_detections=False,
+                   check=contains_any("according to"), extra=has_sources)
+        runner.ask("web-needs-item", "How much does this iPhone cost?", "web", frame=False,
+                   send_detections=False, check=contains_any("which one do you mean"))
         # streamed answers, as the app requests them (Phase 6)
         runner.ask_stream("detections", "How many people are here?", "detections",
                           check=contains_any("three people", "3 people"))

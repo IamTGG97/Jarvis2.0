@@ -89,8 +89,10 @@ class RespondVisionTests(unittest.TestCase):
         self.assertEqual(
             set(body),
             {"response", "memory_warning", "route", "used_vision", "objects_referenced",
-             "confidence", "reason", "vision_warning", "latency_ms"},
+             "confidence", "reason", "vision_warning", "sources", "web_warning", "latency_ms"},
         )
+        self.assertEqual(body["sources"], [])
+        self.assertIsNone(body["web_warning"])
         m.chat.assert_not_called()
         m.vlm.assert_not_called()
         m.retrieve.assert_not_called()

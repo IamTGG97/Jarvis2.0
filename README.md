@@ -99,6 +99,41 @@ The browser's noise suppression, echo cancellation and automatic gain control
 are turned on. If Jarvis still can't hear you, check Windows **Settings ->
 System -> Sound -> Input** and raise the input volume.
 
+### Looking things up on the web
+
+Questions that need the internet are answered from a web search, with the
+sources shown as links under the answer and a "Searched the web" tag:
+
+- **Prices:** "How much does the Sony WH-1000XM5 cost?", "What's the price of a
+  PS5?"
+- **Look up:** "Look up the Eiffel Tower", "Search for electric cars"
+- **Winners, release dates, news:** "Who won the World Series in 2025?", "When
+  does the Nintendo Switch 2 come out?", "Latest news about OpenAI"
+
+Ordinary questions ("What is the capital of France?") still go to the local
+language model. Saying "this" or "it" ("How much does this iPhone cost?") makes
+Jarvis ask which product you mean, because it can't read a model off the camera.
+
+How it works and what to expect:
+
+- **Only the search words leave the computer**, sent to DuckDuckGo (no key, no
+  account). Never audio, camera images, or the conversation. Set
+  `WEB_SEARCH_ENABLED=off` to keep everything local.
+- **No language model reads the web text.** The answer is quoted from the
+  search result summaries, so nothing is made up, and it takes about 1-7 s.
+- **Prices come from result summaries only.** Store pages block automated
+  visits, so only about a third of searches show a price. Jarvis skips old
+  prices, ranges, discounts and monthly plans, names the site for each price,
+  and says that prices vary by seller, condition and storage. If no price shows
+  up it says so instead of guessing.
+- **Searches are spaced at least 6 s apart** and cached for 10 minutes,
+  because DuckDuckGo blocks quick bursts. If it does block, Jarvis says so and
+  waits 90 seconds before trying again. A failed search is not saved to
+  memory.
+- Wikipedia's own API was tried and dropped (it requires contact details in
+  the request); Wikipedia pages still appear in the search results and are
+  preferred for "look up" questions.
+
 ### Streaming answers and spoken replies
 
 Answers appear word by word as the model writes them (`POST

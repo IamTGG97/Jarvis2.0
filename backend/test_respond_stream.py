@@ -58,7 +58,7 @@ class StreamEndpointTests(unittest.TestCase):
         self.assertEqual(
             set(done) - {"type"},
             {"response", "memory_warning", "route", "used_vision", "objects_referenced",
-             "confidence", "reason", "vision_warning", "latency_ms"},
+             "confidence", "reason", "vision_warning", "sources", "web_warning", "latency_ms"},
         )
         m.save.assert_called_once_with(UUID(SESSION), "What is the capital of France?", "Paris is the capital.")
 
