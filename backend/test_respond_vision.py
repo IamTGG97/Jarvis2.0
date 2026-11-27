@@ -281,6 +281,58 @@ class RespondVisionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
 
 
+class RememberRouteTests(unittest.TestCase):
+    def test_new_fact_is_acknowledged_without_a_model_and_saved(self):
+        with Mocks() as m:
+            response = post({"transcript": "My favorite team is the Chicago Bulls.", "session_id": SESSION})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["route"], "remember")
+        self.assertEqual(body["response"], "Got it, your favorite team is the Chicago Bulls. I'll remember that.")
+        self.assertFalse(body["used_vision"])
+        m.chat.assert_not_called()  # no language model
+        m.vlm.assert_not_called()
+        m.retrieve.assert_not_called()  # nothing to look up
+        m.save.assert_called_once_with(
+            UUID(SESSION), "My favorite team is the Chicago Bulls.", body["response"]
+        )
+
+    def test_fact_with_a_camera_frame_attached_is_still_just_remembered(self):
+        # The app sends the frame and detections with every question.
+        with Mocks() as m:
+            response = post({"transcript": "I have a dog named Biscuit.", "session_id": SESSION,
+                             "detections": json.dumps(SCENE)}, jpeg())
+        self.assertEqual(response.json()["route"], "remember")
+        m.chat.assert_not_called()
+        m.vlm.assert_not_called()
+        m.save.assert_called_once()
+
+    def test_questions_still_reach_the_language_model(self):
+        with Mocks(chat_answer="You told me the Bulls.") as m:
+            response = post({"transcript": "Which team do I root for?", "session_id": SESSION})
+        self.assertEqual(response.json()["route"], "text")
+        m.chat.assert_called_once()
+        m.retrieve.assert_called_once()
+
+    def test_failed_save_is_an_error_not_a_false_promise(self):
+        with Mocks() as m:
+            m.save.side_effect = RuntimeError("db down")
+            response = post({"transcript": "My name is George.", "session_id": SESSION})
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("remember that", response.text)
+
+    def test_plain_json_respond_also_acknowledges(self):
+        with Mocks() as m:
+            response = TestClient(main.app).post(
+                "/api/respond", json={"transcript": "My sister's name is Maya.", "session_id": SESSION}
+            )
+        self.assertEqual(
+            response.json(),
+            {"response": "Got it, your sister's name is Maya. I'll remember that.", "memory_warning": None},
+        )
+        m.chat.assert_not_called()
+
+
 class RespondTextCompatibilityTests(unittest.TestCase):
     def test_json_respond_keeps_its_two_keys(self):
         with Mocks(chat_answer="Hi there."):

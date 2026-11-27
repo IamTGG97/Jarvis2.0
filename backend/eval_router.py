@@ -39,7 +39,7 @@ LABELED = [
     ("What did I tell you my sister's name was?", "text"),
     ("Can you recommend a good book?", "text"),
     ("Why is the sky blue?", "text"),
-    ("My favorite color is purple.", "text"),
+    ("My favorite color is purple.", "remember"),
     ("What time is it in London?", "text"),
     ("Write a haiku about coffee.", "text"),
     ("What can you see right now?", "detections"),

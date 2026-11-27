@@ -5,7 +5,7 @@
 
 import type { DetectionBox, DetectionResult } from './detection'
 
-export type AnswerRoute = 'text' | 'detections' | 'vlm' | 'no_vision'
+export type AnswerRoute = 'text' | 'remember' | 'detections' | 'vlm' | 'no_vision'
 
 export type ReferencedObject = {
   label: string // natural word ("phone")
@@ -62,7 +62,7 @@ function detailText(detail: unknown): string {
   return ''
 }
 
-const ROUTES: AnswerRoute[] = ['text', 'detections', 'vlm', 'no_vision']
+const ROUTES: AnswerRoute[] = ['text', 'remember', 'detections', 'vlm', 'no_vision']
 
 function isVisionAnswer(value: unknown): value is VisionAnswer {
   if (!value || typeof value !== 'object') return false
@@ -235,6 +235,8 @@ export function routeTag(answer: Pick<VisionAnswer, 'route' | 'confidence' | 'vi
         : { text: `Looked closely${confidence}`, tone: 'vision', title: `Answered by the local vision model looking at the captured frame.${debug}` }
     case 'no_vision':
       return { text: 'No camera data', tone: 'warning', title: `The question needed the camera, but no frame or detections were sent.${debug}` }
+    case 'remember':
+      return { text: 'Saved to memory', tone: 'memory', title: `You told Jarvis a fact, so it was saved to this conversation's memory.${debug}` }
     default:
       return { text: 'From memory', tone: 'memory', title: `Answered by the language model with conversation memory; the camera was not needed.${debug}` }
   }

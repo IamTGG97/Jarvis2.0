@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 import httpx
 from PIL import Image
 
+import statements
 from vision import COCO_LABELS
 
 logger = logging.getLogger(__name__)
@@ -278,7 +279,7 @@ class Detection:
 
 @dataclass
 class RouteDecision:
-    route: str  # "text" | "detections" | "vlm" | "no_vision"
+    route: str  # "text" | "remember" | "detections" | "vlm" | "no_vision"
     intent: str  # "chat" | "count" | "list" | "locate" | "presence" | "attribute"
     reason: str
     target_labels: list[str] = field(default_factory=list)
@@ -524,6 +525,8 @@ def _route(
 ) -> RouteDecision:
     text = _normalize(question)
     if not is_vision_question(question, detections, has_image):
+        if statements.is_statement(question):
+            return RouteDecision("remember", "chat", "a fact about the user to remember")
         return RouteDecision("text", "chat", "no visual cue in the question")
 
     subject = _subject_text(text)

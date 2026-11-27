@@ -23,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUpload
 
 import reasoning
+import statements
 import vision
 from database import initialize_database
 from memory import remember_turn, retrieve_memory
@@ -445,6 +446,12 @@ async def _answer(
         answer = await _answer_with_vlm(
             transcript, decision, image, detections or [], detector_answer
         )
+    elif decision.route == "remember":
+        # A plain fact about the user: acknowledge it directly. The turn is saved
+        # below, so "I'll remember that" is true whenever this answer is returned.
+        text = statements.acknowledge(transcript)
+        assert text is not None  # the router only picks "remember" for statements
+        answer = reasoning.Answer(text, "remember", False, [], None, decision.reason)
     elif decision.route == "no_vision":
         answer = reasoning.honest_no_vision(decision)
     elif decision.route == "text":

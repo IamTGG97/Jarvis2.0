@@ -72,6 +72,16 @@ class StreamEndpointTests(unittest.TestCase):
         self.assertEqual(events[1]["route"], "detections")
         m.chat.assert_not_called()
 
+    def test_remembered_fact_streams_its_acknowledgement_after_saving(self):
+        with Mocks() as m:
+            response = stream_post({"transcript": "I drink black coffee every morning.", "session_id": SESSION})
+        events = events_of(response)
+        self.assertEqual([e["type"] for e in events], ["delta", "done"])
+        self.assertEqual(events[0]["text"], "Got it, you drink black coffee every morning. I'll remember that.")
+        self.assertEqual(events[1]["route"], "remember")
+        m.chat.assert_not_called()
+        m.save.assert_called_once()
+
     def test_vlm_route_streams_final_tidied_answer(self):
         with Mocks(vlm_answers=["The bottle is clear."]):
             response = stream_post({"transcript": "What color is the bottle?", "session_id": SESSION,

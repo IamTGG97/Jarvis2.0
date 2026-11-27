@@ -42,7 +42,6 @@ class RouterTests(unittest.TestCase):
             "What is my name?",
             "Tell me a joke",
             "What color is a banana?",
-            "Remember that my favorite color is green.",
             "What did I say my dog was called?",
             "How many legs does a spider have?",
             "Is there a word for being happy and sad at once",  # no scene anchor
@@ -98,6 +97,10 @@ class RouterTests(unittest.TestCase):
         self.assertRoutes("text", [
             "Why is the sky blue?",
             "What did I say the color of my car was?",
+        ])
+        # "Remember that ..." is a fact to store, not a camera question.
+        self.assertRoutes("remember", [
+            "Remember that my favorite color is green.",
             "Remember that my mug is the blue one.",
         ])
 
@@ -408,7 +411,13 @@ class AdversarialRouterTests(unittest.TestCase):
                 self.assertEqual(route(question).route, "text")
 
     def test_first_person_statements_are_memory_not_vision(self):
+        # Plain facts are acknowledged directly (route "remember"), never sent
+        # to the detector or the vision model.
         for question in ["My car is red", "I like the color blue.", "My mug is the white one"]:
+            with self.subTest(question=question):
+                self.assertEqual(route(question).route, "remember")
+        # First-person but not a plain fact: still the language model.
+        for question in ["I'm tired", "I want to know the capital of France", "I think my car is red"]:
             with self.subTest(question=question):
                 self.assertEqual(route(question).route, "text")
         # A question that starts with "my" is still a question.

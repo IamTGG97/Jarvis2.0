@@ -162,6 +162,8 @@ async function main() {
     equal(routeTag({ ...ANSWER, route: 'vlm', confidence: 'low', vision_warning: 'timed out' }).tone, 'warning')
     equal(routeTag({ ...ANSWER, route: 'text', confidence: null }).text, 'From memory')
     equal(routeTag({ ...ANSWER, route: 'no_vision', confidence: null }).text, 'No camera data')
+    equal(routeTag({ ...ANSWER, route: 'remember', confidence: null }).text, 'Saved to memory')
+    equal(routeTag({ ...ANSWER, route: 'remember', confidence: null }).tone, 'memory')
     // The debug reason is only a tooltip.
     ok(routeTag(ANSWER).title.includes('locate from detections'), 'reason in title')
     ok(!routeTag(ANSWER).text.includes('locate'), 'reason not in text')
